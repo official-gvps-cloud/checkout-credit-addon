@@ -10,7 +10,7 @@ class CheckoutCreditModule implements AddonModuleInterface
 {
     public function getName(): string { return 'checkout_credit'; }
     public function getDisplayName(): string { return 'Checkout Credit'; }
-    public function getVersion(): string { return '1.0.0'; }
+    public function getVersion(): string { return '1.0.1'; }
     public function getAuthor(): string { return 'GVPS'; }
     public function getDescription(): string
     {

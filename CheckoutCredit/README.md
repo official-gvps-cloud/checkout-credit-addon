@@ -1,7 +1,7 @@
-# Checkout Credit 1.0.0
+# Checkout Credit 1.0.1
 
 Standalone PNLCS addon for the early `InvoicePaid` event on new orders paid with
-account credit. Tested against PNLCS 1.37.0 with MariaDB. No theme dependency,
+account credit. Tested against PNLCS 1.38.0 with MariaDB. No theme dependency,
 schema changes, cron task, or edits to PNLCS are required.
 
 Extract the archive into `modules/Addons` so `CheckoutCredit/CheckoutCreditModule.php`
@@ -9,12 +9,26 @@ exists. Activate **Checkout Credit** under Extensions. Restart long-running
 workers and check the addon's status page. To revert, deactivate and restart workers.
 
 The addon uses the PNLCS service provider convention. Only `OrderService` gets
-a specialized invoice service. It records the credit amount requested by core
-and lets the normal order flow finish linking the invoice, applying promotions
-and screening the order. For a pending order with an unpaid invoice it then
-hands that request to PNLCS's locked `applyCredit` implementation. PNLCS
-handles payment, manual approval rules, provisioning and retries as usual.
-The addon does not reconcile old orders or start queue workers.
+a specialized invoice service. The deferred amount is scoped to one checkout:
+`processOrder` clones the invoice service, so a reused order service or a
+nested checkout cannot settle another order's request. For a pending order
+whose unpaid invoice belongs to the client, the addon hands the recorded
+amount to PNLCS's locked `applyCredit` implementation. PNLCS caps the debit at
+the invoice balance and the client's available credit, and dispatches
+`InvoicePaid` once the invoice is covered; after that the deferred credit is
+consumed, so settling the same invoice again is a no-op.
+
+Every settlement decision is logged through Laravel's logger. Each skipped path
+(order not pending, missing invoice, invoice not unpaid, client mismatch) is
+recorded with order/invoice/client context at info or warning level. A
+settlement failure is logged with the same context and rethrown: the payment
+may have committed before the error, so a failed settlement is never silently
+swallowed. An `InvoicePaid` listener can still throw after the payment: the
+invoice is already paid at that point, the exception surfaces to the checkout
+caller, and it is logged. Review the order before retrying. PNLCS handles
+payment, manual approval rules, provisioning and retries as usual. Core may
+provision products configured for setup on order before payment. The addon
+does not reconcile old orders or start queue workers.
 
 Keep this directory when updating PNLCS. Check the status page and test a
 credit checkout in staging after upgrades. Other providers replacing either
@@ -27,7 +41,17 @@ If upstream fixes checkout, test without this addon before retiring it.
 MariaDB copy of the PNLCS schema with client 1, Panelica product 1, currencies,
 pricing and product groups. Use a database named `checkout_` followed by ten
 lowercase hex characters, with a dedicated database user of the same name.
-Enable only this addon and leave servers, jobs and orders empty. Run from the
-PNLCS root with the scratch database credentials in the environment and
-`php modules/Addons/CheckoutCredit/tests/checkout.php`. The test changes fixture
-data. Discard the database afterwards. No browser or Panelica connection is needed.
+Enable only this addon and leave servers, jobs, orders and failed_jobs empty.
+Run from the PNLCS root with the scratch database credentials in the
+environment and `php modules/Addons/CheckoutCredit/tests/checkout.php`. The
+test changes fixture data. Discard the database afterwards. No browser or
+Panelica connection is needed.
+
+The harness covers full, partial and ordinary payments, manual approval,
+provisioning failure and a fraud hold. It also exercises a duplicate settle
+(the credit is applied once and the second settle is a no-op), a skipped
+status (settling an already-paid invoice is logged and changes nothing) and a
+listener failure (the invoice stays paid, the exception surfaces and is
+logged). Pass `--stock` to assert the addon leaves the stock service bindings
+untouched; the duplicate, skipped and listener cases are skipped in that mode
+because they need the addon binding.
