@@ -3,11 +3,14 @@
 // CLI integration test for the Checkout Credit addon against a disposable
 // MariaDB (checkout_<10 lowercase hex>). Cases:
 //   full, partial, ordinary, manual, failure, fraud - the checkout paths.
+//   no-deferred      - a fraud hold without credit is not a settlement decision.
 //   duplicate        - settling the same invoice twice applies the credit once.
 //   skipped-status   - settling an already-paid invoice is a logged no-op.
 //   listener-exception - a throwing InvoicePaid listener leaves the invoice
 //                         paid, surfaces the exception and logs the failure.
-// The three extra cases need the addon binding and are skipped with --stock.
+// --stock runs the six checkout cases against stock core services and expects
+// stock's own early-payment behaviour; the four extended cases need the addon
+// binding and are skipped in that mode.
 
 use App\Events\InvoicePaid;
 use App\Listeners\AutoAcceptOrderListener;
@@ -43,13 +46,14 @@ function checkCheckout(bool $ok, string $message): void
     }
 }
 
+$stock = in_array('--stock', $argv, true);
 $connection = DB::selectOne('select database() as db, substring_index(current_user(), "@", 1) as account');
 checkCheckout($connection->db === $database && $connection->account === $database, 'Unsafe database');
 foreach (['orders','jobs','servers','failed_jobs'] as $table) {
     checkCheckout(!DB::table($table)->exists(), "Expected empty $table");
 }
 checkCheckout(get_class(app(InvoiceService::class)) === InvoiceService::class, 'Global invoices changed');
-checkCheckout((app(OrderService::class) instanceof CheckoutOrders) === !in_array('--stock',$argv,true), 'Unexpected binding');
+checkCheckout(get_class(app(OrderService::class)) === ($stock ? OrderService::class : CheckoutOrders::class), 'Unexpected binding');
 config(['logging.default'=>'null']);
 Http::preventStrayRequests();
 Mail::fake();
@@ -87,16 +91,21 @@ $module = new class extends ProvisioningService {
 $app->instance(ProvisioningService::class, $module);
 Event::forget(InvoicePaid::class);
 $payments = 0;
-Event::listen(InvoicePaid::class, function ($event) use ($screen, &$payments) {
+$earlyPayments = 0;
+Event::listen(InvoicePaid::class, function ($event) use ($screen, &$payments, &$earlyPayments, $stock) {
     ++$payments;
-    checkCheckout($screen->done && Order::where('invoice_id',$event->invoice->id)->exists(), 'Paid too early');
+    $afterScreenAndLink = $screen->done && Order::where('invoice_id',$event->invoice->id)->exists();
+    if (! $afterScreenAndLink) {
+        ++$earlyPayments;
+    }
+    checkCheckout($stock || $afterScreenAndLink, 'Paid too early');
 });
 Event::listen(InvoicePaid::class, [AutoAcceptOrderListener::class,'handleInvoicePaid']);
 Event::listen(InvoicePaid::class, [RenewOnPaymentListener::class,'handleInvoicePaid']);
 Illuminate\Support\Carbon::setTestNow('2026-12-18 10:00:00');
 $orders = app(OrderService::class);
 foreach (['full'=>100,'partial'=>1,'ordinary'=>0,'manual'=>100,'failure'=>100,'fraud'=>100] as $case=>$credit) {
-    $module->calls = $payments = 0;
+    $module->calls = $payments = $earlyPayments = 0;
     $screen->done = false;
     $screen->hold = $case === 'fraud';
     $module->fail = $case === 'failure';
@@ -107,8 +116,17 @@ foreach (['full'=>100,'partial'=>1,'ordinary'=>0,'manual'=>100,'failure'=>100,'f
     ]], $credit >= 3.99 ? 'credit' : 'manual');
     $invoice = $order->invoice;
     if ($screen->hold) {
-        checkCheckout($order->status==='fraud' && !$payments && !$module->calls, 'Fraud hold');
-        checkCheckout((float)Client::find(1)->credit===100.0 && !DB::table('jobs')->exists(), 'Fraud side effects');
+        if ($stock) {
+            // Stock core applies credit inside invoice creation, before the
+            // fraud screen, so the held order's invoice is paid and the
+            // balance spent.
+            checkCheckout($order->status==='fraud' && $payments===1 && $earlyPayments===1 && !$module->calls, 'Fraud hold');
+            checkCheckout(round((float)$invoice->credit,2)===3.99
+                && round((float)Client::find(1)->credit,2)===96.01 && !DB::table('jobs')->exists(), 'Fraud side effects');
+        } else {
+            checkCheckout($order->status==='fraud' && !$payments && !$module->calls, 'Fraud hold');
+            checkCheckout((float)Client::find(1)->credit===100.0 && !DB::table('jobs')->exists(), 'Fraud side effects');
+        }
         echo "PASS fraud\n";
         continue;
     }
@@ -119,22 +137,39 @@ foreach (['full'=>100,'partial'=>1,'ordinary'=>0,'manual'=>100,'failure'=>100,'f
     }
     $svc = Service::where('order_id',$order->id)->firstOrFail();
     checkCheckout(!$module->calls && $svc->status==='pending', "$case checkout blocked on provisioning");
-    checkCheckout($order->fresh()->status===($case==='manual'?'pending':'active'), "$case acceptance before worker");
+    // Stock fires InvoicePaid during invoice creation, before the order link
+    // and screening: the acceptance listener finds no order and the early
+    // payment advances the new service's due date by a cycle.
+    $slow = in_array($case, ['full','manual','failure'], true);
+    $stockEarly = $stock && $credit >= 3.99;
+    [$expectedStatus, $expectedJobs] = $stock
+        ? ($slow ? ['pending', 0] : ['active', 1])
+        : [$case === 'manual' ? 'pending' : 'active', $case === 'manual' ? 0 : 1];
+    checkCheckout($order->fresh()->status===$expectedStatus, "$case acceptance before worker");
     $jobs = DB::table('jobs')->where('payload','like','%ProvisionOrderedService%')->count();
-    checkCheckout($jobs===($case==='manual'?0:1), "$case queued job count");
+    checkCheckout($jobs===$expectedJobs, "$case queued job count");
     Artisan::call('queue:work', ['connection'=>'database','--stop-when-empty'=>true,'--sleep'=>0,'--tries'=>1]);
     checkCheckout(!DB::table('failed_jobs')->exists(), "$case worker failure");
     $svc->refresh();
     checkCheckout($invoice->fresh()->status==='paid' && $payments===1, "$case payment");
-    checkCheckout($module->calls===($case==='manual'?0:1), "$case provisioning calls");
-    checkCheckout($svc->status===(in_array($case,['manual','failure'])?'pending':'active'), "$case service");
-    checkCheckout($svc->next_due_date->toDateString()==='2027-01-18', "$case renewal date");
+    $expectedCalls = $stock ? ($slow ? 0 : 1) : ($case === 'manual' ? 0 : 1);
+    checkCheckout($module->calls===$expectedCalls, "$case provisioning calls");
+    $expectedService = $stock
+        ? ($slow ? 'pending' : 'active')
+        : (in_array($case, ['manual','failure'], true) ? 'pending' : 'active');
+    checkCheckout($svc->status===$expectedService, "$case service");
+    $expectedDue = $stockEarly ? '2027-02-18' : '2027-01-18';
+    checkCheckout($svc->next_due_date->toDateString()===$expectedDue, "$case renewal date");
     checkCheckout(round((float)Client::find(1)->credit,2)===max(0.0,round($credit-3.99,2)), "$case balance");
+    if ($stock) {
+        checkCheckout($earlyPayments === ($stockEarly ? 1 : 0), "$case stock early payment");
+    }
     echo "PASS $case\n";
 }
 
-// Extended coverage: idempotent settlement, skipped status, listener failure.
-// These cases exercise the addon's own behaviour and are skipped with --stock.
+// Extended coverage: no deferred credit on a fraud hold, idempotent
+// settlement, skipped status, listener failure. These cases exercise the
+// addon's own behaviour and are skipped with --stock.
 if (! in_array('--stock', $argv, true)) {
     config([
         'logging.channels.capture' => [

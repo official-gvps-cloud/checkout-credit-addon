@@ -1,8 +1,9 @@
-# Checkout Credit 1.0.1
+# Checkout Credit 1.0.2
 
 Standalone PNLCS addon for the early `InvoicePaid` event on new orders paid with
-account credit. Tested against PNLCS 1.38.0 with MariaDB. No theme dependency,
-schema changes, cron task, or edits to PNLCS are required.
+account credit. Tested against PNLCS 1.40.0 with MariaDB; compatible with
+PNLCS 1.38.0. No theme dependency, schema changes, cron task, or edits to
+PNLCS are required.
 
 Extract the archive into `modules/Addons` so `CheckoutCredit/CheckoutCreditModule.php`
 exists. Activate **Checkout Credit** under Extensions. Restart long-running
@@ -48,10 +49,23 @@ test changes fixture data. Discard the database afterwards. No browser or
 Panelica connection is needed.
 
 The harness covers full, partial and ordinary payments, manual approval,
-provisioning failure and a fraud hold. It also exercises a duplicate settle
-(the credit is applied once and the second settle is a no-op), a skipped
-status (settling an already-paid invoice is logged and changes nothing) and a
-listener failure (the invoice stays paid, the exception surfaces and is
-logged). Pass `--stock` to assert the addon leaves the stock service bindings
-untouched; the duplicate, skipped and listener cases are skipped in that mode
-because they need the addon binding.
+provisioning failure and a fraud hold. It also exercises a fraud hold without
+deferred credit (no settlement decision is logged), a duplicate settle (the
+credit is applied once and the second settle is a no-op), a skipped status
+(settling an already-paid invoice is logged and changes nothing) and a listener
+failure (the invoice stays paid, the exception surfaces and is logged). Pass
+`--stock` to assert the addon leaves the stock service bindings untouched and
+run the six checkout cases against stock core services instead. Stock core
+applies account credit inside invoice creation, before the order is linked to
+the invoice and before fraud screening; in that mode the cases expect stock's
+own early `InvoicePaid` behaviour. The no-deferred, duplicate, skipped-status
+and listener-exception cases are skipped in `--stock` mode because they need
+the addon binding.
+
+## Changelog
+
+### 1.0.2 - 2026-12-26
+
+- Test harness: the six checkout cases that `tests/checkout.php --stock` runs against stock core services now expect stock's own behaviour instead of the addon's, so `--stock` passes: stock applies account credit inside invoice creation, before the order is linked to the invoice and screened, so the early `InvoicePaid` fires (the 'Paid too early' guard is relaxed for stock only and early payments are counted), the early payment advances the new service's due date a cycle (2027-02-18), and full-credit full/manual/failure orders stay pending with no provisioning. The four extended cases (no-deferred, duplicate, skipped-status, listener-exception) stay skipped in `--stock` because they need the addon binding, and the header and this README now count them correctly. Settlement behaviour is unchanged; the only production-code change is the version string.
+- Documentation: this README now states tested against PNLCS 1.40.0 with MariaDB; compatible with PNLCS 1.38.0, and describes the `--stock` mode as it actually behaves.
+- Verified on PNLCS 1.40.0 (separate install: every suite, the checkout harness and two browser passes) and on 1.38.0 (every suite). No security fixes in this release.
